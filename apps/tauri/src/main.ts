@@ -6,6 +6,12 @@ import {
 } from "@tauri-apps/plugin-global-shortcut";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { api } from "./api";
+import {
+  createSpotifyPollBackoffState,
+  getNextSpotifyPollDelayMs,
+  recordSpotifyPollFailure,
+  recordSpotifyPollSuccess,
+} from "./spotify-polling";
 import { renderIcons } from "./icons";
 import {
   bindingActionType,
@@ -63,8 +69,9 @@ let {
   spotifyPollingPaused,
 } = appState;
 let flashTimeoutId: number | null = null;
-let spotifyPollIntervalId: number | null = null;
+let spotifyPollTimeoutId: number | null = null;
 let spotifyPollInFlight = false;
+let spotifyPollBackoff = createSpotifyPollBackoffState();
 let currentAppVersion = "";
 
 function render() {
@@ -726,6 +733,7 @@ async function refreshSpotifyStatus(message = "Spotify status refreshed.") {
   try {
     await persistCurrentConfig();
     currentSpotifyStatus = await api.spotifyStatus();
+    spotifyPollBackoff = recordSpotifyPollSuccess(spotifyPollBackoff);
     currentHealth = await api.healthCheck();
     busy = false;
     flash(message);
@@ -733,8 +741,11 @@ async function refreshSpotifyStatus(message = "Spotify status refreshed.") {
     render();
   } catch (error) {
     busy = false;
+    spotifyPollBackoff = recordSpotifyPollFailure(spotifyPollBackoff, error).nextState;
+    stopSpotifyPolling();
     flash(asMessage(error), true);
     render();
+    syncSpotifyPolling();
   }
 }
 
@@ -750,6 +761,7 @@ async function setSpotifyTargetDevice(targetId: string) {
   try {
     await persistCurrentConfig();
     currentSpotifyStatus = await api.spotifyStatus();
+    spotifyPollBackoff = recordSpotifyPollSuccess(spotifyPollBackoff);
     currentHealth = await api.healthCheck();
     busy = false;
     const selectedName = currentSpotifyStatus?.target_name ?? "selected Spotify target";
@@ -758,9 +770,15 @@ async function setSpotifyTargetDevice(targetId: string) {
     render();
   } catch (error) {
     busy = false;
+    const failure = recordSpotifyPollFailure(spotifyPollBackoff, error);
+    spotifyPollBackoff = failure.nextState;
+    stopSpotifyPolling();
     flash(asMessage(error), true);
-    addActivity(asMessage(error), "error");
+    if (!failure.isRateLimited) {
+      addActivity(asMessage(error), "error");
+    }
     render();
+    syncSpotifyPolling();
   }
 }
 
@@ -770,13 +788,16 @@ async function pollSpotifyStatus() {
   spotifyPollInFlight = true;
   try {
     currentSpotifyStatus = await api.spotifyStatus();
+    spotifyPollBackoff = recordSpotifyPollSuccess(spotifyPollBackoff);
     if (shouldPollSpotify()) {
       patchSpotifySessionLayout();
     }
-  } catch {
-    // Keep polling resilient and silent.
+  } catch (error) {
+    // Keep polling resilient, silent, and respectful of 429/Retry-After backoff.
+    spotifyPollBackoff = recordSpotifyPollFailure(spotifyPollBackoff, error).nextState;
   } finally {
     spotifyPollInFlight = false;
+    syncSpotifyPolling();
   }
 }
 
@@ -839,17 +860,19 @@ function syncSpotifyPolling() {
     return;
   }
 
-  if (spotifyPollIntervalId !== null) return;
+  if (spotifyPollTimeoutId !== null || spotifyPollInFlight) return;
 
-  spotifyPollIntervalId = window.setInterval(() => {
+  const delayMs = getNextSpotifyPollDelayMs(spotifyPollBackoff, currentSpotifyStatus);
+  spotifyPollTimeoutId = window.setTimeout(() => {
+    spotifyPollTimeoutId = null;
     void pollSpotifyStatus();
-  }, 2500);
+  }, delayMs);
 }
 
 function stopSpotifyPolling() {
-  if (spotifyPollIntervalId === null) return;
-  window.clearInterval(spotifyPollIntervalId);
-  spotifyPollIntervalId = null;
+  if (spotifyPollTimeoutId === null) return;
+  window.clearTimeout(spotifyPollTimeoutId);
+  spotifyPollTimeoutId = null;
 }
 
 function handleSpotifyPollingVisibility() {
@@ -866,6 +889,7 @@ async function runSpotifyPlayerAction(loadingMessage: string, action: () => Prom
     await persistCurrentConfig();
     const result = await action();
     currentSpotifyStatus = await api.spotifyStatus();
+    spotifyPollBackoff = recordSpotifyPollSuccess(spotifyPollBackoff);
     currentHealth = await api.healthCheck();
     busy = false;
     flash(result.message);
@@ -873,9 +897,15 @@ async function runSpotifyPlayerAction(loadingMessage: string, action: () => Prom
     render();
   } catch (error) {
     busy = false;
+    const failure = recordSpotifyPollFailure(spotifyPollBackoff, error);
+    spotifyPollBackoff = failure.nextState;
+    stopSpotifyPolling();
     flash(asMessage(error), true);
-    addActivity(asMessage(error), "error");
+    if (!failure.isRateLimited) {
+      addActivity(asMessage(error), "error");
+    }
     render();
+    syncSpotifyPolling();
   }
 }
 
